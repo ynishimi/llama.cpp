@@ -4,6 +4,8 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <fstream>
+#include <iterator>
 
 // fill the batch with tokens at consecutive positions starting from pos_0, output logits only for the last one
 static void batch_set_tokens(llama_batch_ext * batch, const llama_token * tokens, int32_t n_tokens, llama_pos pos_0) {
@@ -95,7 +97,17 @@ int main(int argc, char ** argv) {
     llama_model_params model_params = llama_model_default_params();
     model_params.n_gpu_layers = ngl;
 
-    llama_model * model = llama_model_load_from_file(model_path.c_str(), model_params);
+
+    std::ifstream ifs(model_path.c_str());
+
+    std::vector<uint8_t> blob((std::istreambuf_iterator<char>(ifs)), {});
+
+    // load data in memory using fmemopen
+    FILE * fp = fmemopen(blob.data(), blob.size(), "rb");
+
+    model_params.load_mode = LLAMA_LOAD_MODE_NONE;
+    llama_model * model = llama_model_load_from_file_ptr(fp, model_params);
+    fclose(fp);
 
     if (model == NULL) {
         fprintf(stderr , "%s: error: unable to load model\n" , __func__);
