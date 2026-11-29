@@ -176,6 +176,7 @@ struct llama_model_loader {
         const std::string & fname,
         std::vector<std::string> & splits, // optional, only need if the split does not follow naming scheme
         FILE * file,
+        const llama_file_reader * reader,
         llama_load_mode load_mode,
         bool check_tensors,
         bool no_alloc,

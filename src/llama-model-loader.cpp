@@ -541,6 +541,7 @@ llama_model_loader::llama_model_loader(
         const std::string & fname,
         std::vector<std::string> & splits,
         FILE * file,
+        const llama_file_reader * reader,
         llama_load_mode load_mode,
         bool check_tensors,
         bool no_alloc,
@@ -759,17 +760,21 @@ llama_model_loader::llama_model_loader(
         if (files.size() > 1) {
             LLAMA_LOG_INFO("%s: additional %zu GGUFs metadata loaded.\n", __func__, files.size() - 1);
         }
-    } else if (file != nullptr) {
+    } else if (file != nullptr || reader != nullptr) {
         struct ggml_context * ctx = NULL;
         struct gguf_init_params params = {
             /*.no_alloc = */ true,
             /*.ctx      = */ &ctx,
         };
 
-        metadata_ptr.reset(gguf_init_from_file_ptr(file, params));
+        if (file != nullptr) {
+            metadata_ptr.reset(gguf_init_from_file_ptr(file, params));
+        } else {
+            metadata_ptr.reset(gguf_init_from_callback(reader->read, reader->userdata, 0, reader->size, params));
+        }
         metadata = metadata_ptr.get();
         if (metadata == nullptr) {
-            throw std::runtime_error(format("%s: failed to load model from file pointer", __func__));
+            throw std::runtime_error(format("%s: failed to load model from %s", __func__, file != nullptr ? "file pointer" : "read callback"));
         }
 
         // mmap places tensors at their file offsets, so an embedded GGUF must be aligned in the file too
@@ -782,7 +787,7 @@ llama_model_loader::llama_model_loader(
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
 
-        files.emplace_back(new llama_file(file));
+        files.emplace_back(file != nullptr ? new llama_file(file) : new llama_file(*reader));
         contexts.emplace_back(ctx);
 
         // Save tensors data offset info of the main file.

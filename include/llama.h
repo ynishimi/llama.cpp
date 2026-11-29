@@ -539,6 +539,15 @@ extern "C" {
                                    FILE * file,
               struct llama_model_params   params);
 
+    typedef size_t (*llama_model_read_t)(void * userdata, void * dst, uint64_t offset, size_t len);
+
+    // Load a model through a read callback
+    LLAMA_API struct llama_model * llama_model_load_from_reader(
+                       llama_model_read_t   read,
+                                   void *   userdata,
+                                 uint64_t   size,
+              struct llama_model_params   params);
+
     // Load a model from multiple splits (support custom naming scheme)
     // The paths must be in the correct order
     LLAMA_API struct llama_model * llama_model_load_from_splits(

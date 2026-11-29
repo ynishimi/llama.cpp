@@ -17,9 +17,16 @@ using llama_files  = std::vector<std::unique_ptr<llama_file>>;
 using llama_mmaps  = std::vector<std::unique_ptr<llama_mmap>>;
 using llama_mlocks = std::vector<std::unique_ptr<llama_mlock>>;
 
+struct llama_file_reader {
+    size_t (*read)(void * userdata, void * dst, uint64_t offset, size_t len); // callback
+    void * userdata;
+    size_t size;
+};
+
 struct llama_file {
     llama_file(const char * fname, const char * mode, bool use_direct_io = false);
     llama_file(FILE * file);
+    llama_file(const llama_file_reader & reader);
     ~llama_file();
 
     size_t tell() const;

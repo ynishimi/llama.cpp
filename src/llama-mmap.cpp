@@ -184,6 +184,9 @@ struct llama_file::impl {
     }
 
     size_t tell() const {
+        if (reader.read) {
+            return reader_pos;
+        }
         LARGE_INTEGER li;
         li.QuadPart = 0;
         BOOL ret = SetFilePointerEx(fp_win32, li, &li, FILE_CURRENT);
@@ -199,6 +202,11 @@ struct llama_file::impl {
         static_assert(SEEK_CUR == FILE_CURRENT, "SEEK_CUR != FILE_CURRENT");
         static_assert(SEEK_END == FILE_END, "SEEK_END != FILE_END");
 
+        if (reader.read) {
+            reader_seek(offset, whence);
+            return;
+        }
+
         LARGE_INTEGER li;
         li.QuadPart = offset;
         BOOL ret = SetFilePointerEx(fp_win32, li, NULL, whence);
@@ -209,6 +217,10 @@ struct llama_file::impl {
 
     void read_raw_unsafe(void * ptr, size_t len) {
         if (len == 0) {
+            return;
+        }
+        if (reader.read) {
+            reader_read(ptr, len);
             return;
         }
 
@@ -366,6 +378,9 @@ struct llama_file::impl {
     }
 
     void write_raw(const void * ptr, size_t len) const {
+        if (reader.read) {
+            throw std::runtime_error("a callback-backed file is read-only");
+        }
         size_t bytes_written = 0;
         while (bytes_written < len) {
             size_t chunk_size = std::min<size_t>(len - bytes_written, LLAMA_DIRECT_IO_BUFFER_SIZE);
@@ -455,6 +470,9 @@ struct llama_file::impl {
     }
 
     size_t tell() const {
+        if (reader.read) {
+            return reader_pos;
+        }
         if (fd == -1) {
             off_t ret = llama_mmap_ftell(fp);
             if (ret == -1) {
@@ -472,6 +490,10 @@ struct llama_file::impl {
     }
 
     void seek(size_t offset, int whence) const {
+        if (reader.read) {
+            reader_seek(offset, whence);
+            return;
+        }
         off_t ret = 0;
         if (fd == -1) {
             ret = llama_mmap_fseek(fp, offset, whence);
@@ -485,6 +507,10 @@ struct llama_file::impl {
 
     void read_raw_unsafe(void * ptr, size_t len) {
         if (len == 0) {
+            return;
+        }
+        if (reader.read) {
+            reader_read(ptr, len);
             return;
         }
         errno = 0;
@@ -599,6 +625,9 @@ struct llama_file::impl {
     }
 
     void write_raw(const void * ptr, size_t len) const {
+        if (reader.read) {
+            throw std::runtime_error("a callback-backed file is read-only");
+        }
         if (len == 0) {
             return;
         }
@@ -637,12 +666,42 @@ struct llama_file::impl {
     FILE * fp{};
     size_t size{};
     bool owns_fp = true;
+
+    llama_file_reader reader{};
+    mutable size_t    reader_pos = 0;
+
+    impl(const llama_file_reader & file_reader) : reader(file_reader) {
+        size = file_reader.size;
+    }
+
+    void reader_seek(size_t offset, int whence) const {
+        const size_t base = whence == SEEK_SET ? 0 : whence == SEEK_CUR ? reader_pos : size;
+        // if (offset > size - base) {
+        //     throw std::runtime_error(format("seek error: %zu + %zu is past the end of the file (%zu)", base, offset, size));
+        // }
+        reader_pos = base + offset;
+    }
+
+    void reader_read(void * ptr, size_t len) {
+        size_t bytes_read = 0;
+        while (bytes_read < len) {
+            const size_t to_read = len - bytes_read;
+            const size_t ret = reader.read(reader.userdata, static_cast<char *>(ptr) + bytes_read, reader_pos, to_read);
+            if (ret == 0) {
+                throw std::runtime_error(format("read error: got %zu of %zu bytes at offset %zu", bytes_read, len, reader_pos));
+            }
+            bytes_read += ret;
+            reader_pos += ret;
+        }
+    }
 };
 
 llama_file::llama_file(const char * fname, const char * mode, const bool use_direct_io) :
     pimpl(std::make_unique<impl>(fname, mode, use_direct_io)) {}
 
 llama_file::llama_file(FILE * file) : pimpl(std::make_unique<impl>(file)) {}
+
+llama_file::llama_file(const llama_file_reader & reader) : pimpl(std::make_unique<impl>(reader)) {}
 
 llama_file::~llama_file() = default;
 
@@ -653,6 +712,9 @@ size_t llama_file::read_alignment() const { return pimpl->read_alignment(); }
 bool llama_file::has_direct_io() const { return pimpl->has_direct_io(); }
 
 int llama_file::file_id() const {
+    if (pimpl->reader.read) {
+        throw std::runtime_error("a callback-backed file has no file descriptor");
+    }
 #ifdef _WIN32
     return _fileno(pimpl->fp);
 #else
