@@ -1,9 +1,45 @@
 #include "llama.h"
+#include <algorithm>
 #include <clocale>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <vector>
+
+struct my_user_data {
+    std::ifstream        file;
+    std::vector<uint8_t> ram;
+    uint64_t             ram_begin = 0;
+    uint64_t             size      = 0;
+};
+
+static size_t my_read_callback(void * userdata, void * dst, uint64_t offset, size_t len) {
+    auto * src = (my_user_data *) userdata;
+    if (offset + len > src->size) {
+        return 0;
+    }
+    const size_t total = len;
+    char * out = (char *) dst;
+
+    // read from disk for the first half of the model, before ram_begin
+    if (offset < src->ram_begin) {
+        const size_t n = std::min<uint64_t>(len, src->ram_begin - offset);
+        src->file.seekg(offset);
+        if (!src->file.read(out, n)) {
+            return 0;
+        }
+        out    += n;
+        offset += n;
+        len    -= n;
+    }
+
+    // read from RAM for the second half
+    // The part of the model at/after offset - ram_begin is available at RAM this time
+    memcpy(out, src->ram.data() + (offset - src->ram_begin), len);
+
+    return total;
+}
 
 // fill the batch with tokens at consecutive positions starting from pos_0, output logits only for the last one
 static void batch_set_tokens(llama_batch_ext * batch, const llama_token * tokens, int32_t n_tokens, llama_pos pos_0) {
@@ -95,7 +131,31 @@ int main(int argc, char ** argv) {
     llama_model_params model_params = llama_model_default_params();
     model_params.n_gpu_layers = ngl;
 
-    llama_model * model = llama_model_load_from_file(model_path.c_str(), model_params);
+    llama_model * model = nullptr;
+    {
+        my_user_data src;
+        src.file.open(model_path);
+        if (!src.file) {
+            fprintf(stderr, "%s: error: unable to open %s\n", __func__, model_path.c_str());
+            return 1;
+        }
+        src.file.seekg(0, std::ios::end);
+        src.size      = src.file.tellg();
+        src.ram_begin = src.size / 2;  // first half of the model is in the disk, and the rest is stored at RAM in this example
+
+        // copy the second half of the file into RAM
+        src.ram.resize(src.size - src.ram_begin);
+        src.file.seekg(src.ram_begin);
+        if (!src.file.read((char *) src.ram.data(), src.ram.size())) {
+            fprintf(stderr, "%s: error: unable to read %s\n", __func__, model_path.c_str());
+            return 1;
+        }
+
+        // llama.cpp calls my_read_callback whenever it needs bytes of the model
+        model = llama_model_load_from_reader(my_read_callback, &src, src.size, model_params);
+
+        // the weights are now in the model's own buffers, so src is freed at the end of this block
+    }
 
     if (model == NULL) {
         fprintf(stderr , "%s: error: unable to load model\n" , __func__);
