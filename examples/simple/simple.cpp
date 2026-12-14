@@ -3,42 +3,73 @@
 #include <clocale>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
 #include <string>
+#include <sys/stat.h>
 #include <vector>
 
+extern "C" {
+#include "provider.h"
+}
+
 struct my_user_data {
-    std::ifstream        file;
-    std::vector<uint8_t> ram;
-    uint64_t             ram_begin = 0;
-    uint64_t             size      = 0;
+    struct cache    c;
+    struct provider p;
+    uint64_t        size = 0;
 };
+
+
+static bool provider_read(provider * p, unsigned char * dst, uint64_t offset, size_t len) {
+    provider_req reqs[PENDING_MAX];
+    for (auto & r : reqs) {
+        r.state = REQ_DONE;
+    }
+
+    bool failed = false;
+    while (true) {
+        for (auto & r : reqs) {
+            if (r.state == REQ_ERROR) {
+                failed = true;
+            }
+            const bool free = r.state == REQ_DONE || r.state == REQ_ERROR;
+            if (!free || failed || len == 0) {
+                continue;
+            }
+
+            // register new req
+            const int    block_id = offset / SLOT_SIZE;
+            const size_t off      = offset % SLOT_SIZE;
+            r = {
+                .block_id = block_id,
+                .off      = off,
+                .len      = std::min<size_t>(SLOT_SIZE - off, len),
+                .dst      = dst,
+                .state    = REQ_NEW,
+                .slot     = -1,
+            };
+            if (provider_register_req(p, &r) != 0) {
+                r.state = REQ_ERROR;
+                failed  = true;
+                continue;
+            }
+            offset += r.len;
+            dst    += r.len;
+            len    -= r.len;
+        }
+
+        if (p->n_pending == 0 && (failed || len == 0)) {
+            break;
+        }
+        provider_poll(p);
+    }
+    return !failed;
+}
 
 static size_t my_read_callback(void * userdata, void * dst, uint64_t offset, size_t len) {
     auto * src = (my_user_data *) userdata;
     if (offset + len > src->size) {
         return 0;
     }
-    const size_t total = len;
-    char * out = (char *) dst;
-
-    // read from disk for the first half of the model, before ram_begin
-    if (offset < src->ram_begin) {
-        const size_t n = std::min<uint64_t>(len, src->ram_begin - offset);
-        src->file.seekg(offset);
-        if (!src->file.read(out, n)) {
-            return 0;
-        }
-        out    += n;
-        offset += n;
-        len    -= n;
-    }
-
-    // read from RAM for the second half
-    // The part of the model at/after offset - ram_begin is available at RAM this time
-    memcpy(out, src->ram.data() + (offset - src->ram_begin), len);
-
-    return total;
+    return provider_read(&src->p, (unsigned char *) dst, offset, len) ? len : 0;
 }
 
 // fill the batch with tokens at consecutive positions starting from pos_0, output logits only for the last one
@@ -134,27 +165,46 @@ int main(int argc, char ** argv) {
     llama_model * model = nullptr;
     {
         my_user_data src;
-        src.file.open(model_path);
-        if (!src.file) {
+        struct stat st;
+        if (stat(model_path.c_str(), &st) != 0) {
+            fprintf(stderr, "%s: error: unable to stat %s\n", __func__, model_path.c_str());
+            return 1;
+        }
+        src.size = (uint64_t) st.st_size;
+
+        const int n_slots = (src.size + SLOT_SIZE - 1) / SLOT_SIZE;
+        if (cache_init(&src.c, n_slots) != 0) {
+            fprintf(stderr, "%s: error: unable to init cache\n", __func__);
+            return 1;
+        }
+        if (provider_fake_init(&src.p, &src.c, model_path.c_str()) != 0) {
             fprintf(stderr, "%s: error: unable to open %s\n", __func__, model_path.c_str());
-            return 1;
-        }
-        src.file.seekg(0, std::ios::end);
-        src.size      = src.file.tellg();
-        src.ram_begin = src.size / 2;  // first half of the model is in the disk, and the rest is stored at RAM in this example
-
-        // copy the second half of the file into RAM
-        src.ram.resize(src.size - src.ram_begin);
-        src.file.seekg(src.ram_begin);
-        if (!src.file.read((char *) src.ram.data(), src.ram.size())) {
-            fprintf(stderr, "%s: error: unable to read %s\n", __func__, model_path.c_str());
+            cache_destroy(&src.c);
             return 1;
         }
 
-        // llama.cpp calls my_read_callback whenever it needs bytes of the model
-        model = llama_model_load_from_reader(my_read_callback, &src, src.size, model_params);
+// the first attempt should be slow, the second attempt should be faster thanks to the cache
+        for (int i = 0; i < 2; i++) {
+            if (model != nullptr) {
+                llama_model_free(model);
+            }
+            const long hit0  = src.c.n_hit;
+            const long miss0 = src.c.n_miss;
+            const int64_t t0 = ggml_time_us();
 
-        // the weights are now in the model's own buffers, so src is freed at the end of this block
+            // llama.cpp calls my_read_callback whenever it needs bytes of the model
+            model = llama_model_load_from_reader(my_read_callback, &src, src.size, model_params);
+
+            const int64_t t1 = ggml_time_us();
+            fprintf(stderr, "%s: load %d: %.3f s, hit=%ld miss=%ld\n", __func__, i + 1,
+                    (t1 - t0) / 1e6, src.c.n_hit - hit0, src.c.n_miss - miss0);
+            if (model == nullptr) {
+                break;
+            }
+        }
+
+        provider_destroy(&src.p);
+        cache_destroy(&src.c);
     }
 
     if (model == NULL) {
