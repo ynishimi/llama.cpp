@@ -61,9 +61,10 @@ static bool provider_read(provider * p, unsigned char * dst, uint64_t offset, si
         if (p->n_pending == 0 && (failed || len == 0)) {
             break;
         }
-    provider_start(p);
-
-    ax_run(&rt);
+        provider_start(p);
+        if (p->n_pending > 0) {
+            ax_run(&rt);
+        }
     }
     return !failed;
 }
@@ -89,7 +90,8 @@ static void batch_set_tokens(llama_batch_ext * batch, const llama_token * tokens
 
 static void print_usage(int, char ** argv) {
     printf("\nexample usage:\n");
-    printf("\n    %s -m model.gguf [-n n_predict] [-ngl n_gpu_layers] [prompt]\n", argv[0]);
+    printf("\n    %s -m model.gguf [-n n_predict] [-ngl n_gpu_layers] [--pause] [prompt]\n", argv[0]);
+    printf("\n    --pause  wait for return between the two loads \n");  // todo: test
     printf("\n");
 }
 
@@ -104,6 +106,9 @@ int main(int argc, char ** argv) {
     int ngl = 99;
     // number of tokens to predict
     int n_predict = 32;
+    // wait for return between the first and the second load
+    // todo: test
+    bool        pause     = false;
 
     // parse command line arguments
 
@@ -141,6 +146,9 @@ int main(int argc, char ** argv) {
                     print_usage(argc, argv);
                     return 1;
                 }
+                // todo: test
+            } else if (strcmp(argv[i], "--pause") == 0) {
+                pause = true;
             } else {
                 // prompt starts here
                 break;
@@ -210,11 +218,15 @@ int main(int argc, char ** argv) {
             if (model != nullptr) {
                 llama_model_free(model);
             }
+            // todo: test
+            if (i > 0 && pause) {
+                fprintf(stderr, "%s: press return to start load %d\n", __func__, i + 1);
+                getchar();
+            }
             const long hit0  = src.c.n_hit;
             const long miss0 = src.c.n_miss;
             const int64_t t0 = ggml_time_us();
 
-            // llama.cpp calls my_read_callback whenever it needs bytes of the model
             model = llama_model_load_from_reader(my_read_callback, &src, src.size, model_params);
 
             const int64_t t1 = ggml_time_us();

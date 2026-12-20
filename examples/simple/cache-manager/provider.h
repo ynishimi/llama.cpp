@@ -51,7 +51,6 @@ int provider_register_req(struct provider *p, struct provider_req *req);
 
 void provider_start(struct provider *p);
 
-// callbacks for tcp_axsock_ops (ptr is struct provider *)
 void on_connect(void *ptr, int status);
 void on_write(void *ptr, ssize_t status);
 void on_read(void *ptr, ssize_t status);

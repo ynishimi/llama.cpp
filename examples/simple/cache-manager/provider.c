@@ -197,6 +197,16 @@ void on_read(void *ptr, ssize_t status)
     if (r <= 0)
     {
         fprintf(stderr, "read: %s\n", r == 0 ? "connection closed" : strerror((int)-r));
+        for (int i = 0; i < PENDING_MAX; i++)
+        {
+            if (p->pending[i] != NULL)
+            {
+                p->pending[i]->state = REQ_ERROR;
+                p->pending[i] = NULL;
+            }
+        }
+        p->n_pending = 0;
+        p->connected = 0;
         return;
     }
 
