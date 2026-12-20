@@ -11,6 +11,8 @@ extern "C" {
 #include "provider.h"
 }
 
+static ax_loop_t rt;
+
 struct my_user_data {
     struct cache    c;
     struct provider p;
@@ -59,7 +61,9 @@ static bool provider_read(provider * p, unsigned char * dst, uint64_t offset, si
         if (p->n_pending == 0 && (failed || len == 0)) {
             break;
         }
-        provider_poll(p);
+    provider_start(p);
+
+    ax_run(&rt);
     }
     return !failed;
 }
@@ -177,13 +181,31 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "%s: error: unable to init cache\n", __func__);
             return 1;
         }
-        if (provider_fake_init(&src.p, &src.c, model_path.c_str()) != 0) {
-            fprintf(stderr, "%s: error: unable to open %s\n", __func__, model_path.c_str());
+        if (provider_init(&src.p, &src.c) != 0) {
+            fprintf(stderr, "%s: error: unable to init provider\n", __func__);
             cache_destroy(&src.c);
             return 1;
         }
 
-// the first attempt should be slow, the second attempt should be faster thanks to the cache
+        // ax
+        if (ax_init(&rt) != 0) {
+            return 1;
+        }
+        static const struct tcp_axsock_ops ops = {
+            .on_connect = on_connect,
+            .on_read    = on_read,
+            .on_write   = on_write,
+        };
+        struct tcp_axsock_cb cb = { .ptr = &src.p, .ops = &ops };
+        if (tcp_init_axsock(&src.p.sk, &rt, &cb) != 0) {
+            return -1;
+        }
+
+        struct socket_addr addr;
+        socket_addr_set(&addr, 127, 0, 0, 1, PORT);
+        tcp_axconnect_ip4(&src.p.sk, &addr);
+
+        // the first attempt should be slow, the second attempt should be faster thanks to the cache
         for (int i = 0; i < 2; i++) {
             if (model != nullptr) {
                 llama_model_free(model);
@@ -203,8 +225,11 @@ int main(int argc, char ** argv) {
             }
         }
 
-        provider_destroy(&src.p);
-        cache_destroy(&src.c);
+    provider_destroy(&src.p);
+    cache_destroy(&src.c);
+
+    tcp_deinit_axsock(&src.p.sk);
+    ax_deinit(&rt);
     }
 
     if (model == NULL) {

@@ -1,27 +1,17 @@
 #include <assert.h>
 #include <stdio.h>
-#include <fcntl.h>
-#include <unistd.h>
 #include <errno.h>
-#include <arpa/inet.h>
 #include <string.h>
-#include <sys/socket.h>
 
 #include "block.h"
 #include "provider.h"
 #include "cache.h"
 
-#define PORT 8080
+#define PORT 8081
 
-int provider_fake_init(struct provider *p, struct cache *c, const char *path)
+int provider_init(struct provider *p, struct cache *c)
 {
     memset(p, 0, sizeof(*p));
-    p->fd = -1;
-
-    p->fd = open(path, O_RDONLY);
-    if (p->fd < 0)
-        return -1;
-
     p->c = c;
 
     return 0;
@@ -29,11 +19,6 @@ int provider_fake_init(struct provider *p, struct cache *c, const char *path)
 
 void provider_destroy(struct provider *p)
 {
-    if (p->fd >= 0)
-    {
-        close(p->fd);
-        p->fd = -1;
-    }
 }
 
 // registers req
@@ -58,7 +43,91 @@ int provider_register_req(struct provider *p, struct provider_req *req)
     return 1;
 }
 
-void provider_poll(struct provider *p)
+static void reserve_slot(struct provider *p, struct provider_req *req)
+{
+    if (req->slot == -1)
+        req->slot = cache_reserve_slot(p->c, req->block_id);
+}
+
+static void send_req_msg(struct provider *p, struct provider_req *req)
+{
+    tcp_axwrite_all(&p->w, &req->block_id, sizeof(req->block_id));
+    req->state = REQ_LOADING;
+}
+
+// 4. if slots are given, starts loading from remote
+static void reserve_slot_and_send_msg_req(struct provider *p)
+{
+    if (!p->connected || !tcp_axwrite_available(&p->w))
+        return;
+
+    for (int i = 0; i < PENDING_MAX; i++)
+    {
+        struct provider_req *req = p->pending[i];
+        if (req == NULL)
+            continue;
+
+        if (req->state == REQ_WAIT_SLOT)
+        {
+            reserve_slot(p, req);
+            if (req->slot == -1)
+            {
+                // slot not ready yet
+                continue;
+            }
+
+            send_req_msg(p, req);
+            return;
+        }
+    }
+}
+
+// waits for the next block_msg; it arrives in on_read
+static void start_recv_block_msg(struct provider *p)
+{
+    if (p->connected && !p->reading && p->n_pending > 0)
+    {
+        p->reading = 1;
+        tcp_axread_exact(&p->r, &p->msg, sizeof(p->msg));
+    }
+}
+
+static void progress(struct provider *p)
+{
+    reserve_slot_and_send_msg_req(p);
+    start_recv_block_msg(p);
+}
+
+void on_connect(void *ptr, int status)
+{
+    struct provider *p = ptr;
+    if (status != 0)
+    {
+        printf("Connection Failed\n");
+        return;
+    }
+    p->connected = 1;
+    tcp_reset_axwrite(&p->w, &p->sk);
+    tcp_reset_axread(&p->r, &p->sk);
+    progress(p);
+}
+
+void on_write(void *ptr, ssize_t status)
+{
+    struct provider *p = ptr;
+    int err = tcp_on_axwrite(&p->w, status);
+    if (err == EAGAIN)
+        return;
+    if (err != 0)
+    {
+        fprintf(stderr, "write: %s\n", strerror(err));
+        return;
+    }
+    progress(p);
+}
+
+// starts the registered requests: hits complete here, misses are loaded from remote
+void provider_start(struct provider *p)
 {
     for (int i = 0; i < PENDING_MAX; i++)
     {
@@ -71,56 +140,19 @@ void provider_poll(struct provider *p)
         if (req->state == REQ_NEW)
         {
             // should we make this also nonblock?
-            int slot_id = cache_load_req(p->c, req->block_id);
+            int slot_id = cache_locate(p->c, req->block_id);
             {
                 if (slot_id == -1)
                 {
-                    // 2. if cache miss happens, requests a new slot
+                    // 2. if cache miss happens, mark as wait
                     req->state = REQ_WAIT_SLOT;
                 }
                 else
                 {
                     // 3. if cache hits, resolves cache and mark requests as done
-                    // get data
-                    // todo: do we have to make it nonblock?
                     memcpy(req->dst, p->c->slots[slot_id].data + req->off, req->len);
-
                     req->state = REQ_DONE;
                 }
-            }
-        }
-
-        // 4. if slots are given, starts loading from remote
-        // todo: local load for now
-        if (req->state == REQ_WAIT_SLOT)
-        {
-            if (req->slot == -1)
-            {
-                req->slot = cache_reserve_slot(p->c, req->block_id);
-                if (req->slot == -1)
-                {
-                    // slot not ready yet
-                    continue;
-                }
-            }
-
-            // load
-            struct cache_slot *slot = &(p->c->slots[req->slot]);
-            ssize_t r = pread(p->fd, slot->data, sizeof(slot->data), (off_t)req->block_id * SLOT_SIZE);
-            if (r < 0 && errno == EWOULDBLOCK)
-                continue;
-            if (r < 0)
-            {
-                perror("read");
-                cache_release_slot(p->c, req->slot);
-                req->state = REQ_ERROR;
-            }
-            else
-            {
-                cache_mark_loaded(p->c, req->slot);
-                memcpy(req->dst, slot->data + req->off, req->len);
-
-                req->state = REQ_DONE;
             }
         }
 
@@ -130,4 +162,45 @@ void provider_poll(struct provider *p)
             p->n_pending--;
         }
     }
+
+    progress(p);
+}
+
+static void complete_req(struct provider *p)
+{
+    for (int i = 0; i < PENDING_MAX; i++)
+    {
+        struct provider_req *req = p->pending[i];
+        if (req == NULL || req->state != REQ_LOADING || req->block_id != p->msg.block_id)
+            continue;
+
+        // load
+        struct cache_slot *slot = &(p->c->slots[req->slot]);
+        memcpy(slot->data, p->msg.data, sizeof(slot->data));
+        cache_mark_loaded(p->c, req->slot);
+        memcpy(req->dst, slot->data + req->off, req->len);
+
+        req->state = REQ_DONE;
+        p->pending[i] = NULL;
+        p->n_pending--;
+        break;
+    }
+}
+
+void on_read(void *ptr, ssize_t status)
+{
+    struct provider *p = ptr;
+    ssize_t r = tcp_on_axread(&p->r, status);
+    if (r == -EAGAIN)
+        return;
+    p->reading = 0;
+    if (r <= 0)
+    {
+        fprintf(stderr, "read: %s\n", r == 0 ? "connection closed" : strerror((int)-r));
+        return;
+    }
+
+    complete_req(p);
+
+    progress(p);
 }

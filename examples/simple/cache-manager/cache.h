@@ -29,7 +29,7 @@ struct cache
 
 int cache_init(struct cache *c, int n_slots);
 void cache_destroy(struct cache *c);
-int cache_load_req(struct cache *c, int block_id);
+int cache_locate(struct cache *c, int block_id);
 
 int cache_reserve_slot(struct cache *c, int block_id);
 

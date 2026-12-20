@@ -24,7 +24,7 @@ void cache_destroy(struct cache *c)
     free(c->slots);
 }
 
-int cache_load_req(struct cache *c, int block_id)
+int cache_locate(struct cache *c, int block_id)
 {
     for (int slot_id = 0; slot_id < c->n_slots; slot_id++)
     {
